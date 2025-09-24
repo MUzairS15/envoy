@@ -93,7 +93,7 @@ ClientContextImpl::ClientContextImpl(Stats::Scope& scope,
               static_cast<ContextImpl*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
           ClientContextImpl* client_context_impl = dynamic_cast<ClientContextImpl*>(context_impl);
           RELEASE_ASSERT(client_context_impl != nullptr, ""); // for Coverity
-          return client_context_impl->newSessionKey(session);
+          return client_context_impl->newSessionKey(ssl, session);
         });
   }
 }
@@ -159,27 +159,15 @@ ClientContextImpl::newSsl(const Network::TransportSocketOptionsConstSharedPtr& o
   SSL_set_enforce_rsa_key_usage(ssl_con.get(), enforce_rsa_key_usage_);
 
   if (max_session_keys_ > 0) {
-    if (session_keys_single_use_) {
-      // Stored single-use session keys, use write/write locks.
-      absl::WriterMutexLock l(&session_keys_mu_);
-      if (!session_keys_.empty()) {
-        // Use the most recently stored session key, since it has the highest
-        // probability of still being recognized/accepted by the server.
-        SSL_SESSION* session = session_keys_.front().get();
-        SSL_set_session(ssl_con.get(), session);
-        // Remove single-use session key (TLS 1.3) after first use.
-        if (SSL_SESSION_should_be_single_use(session)) {
-          session_keys_.pop_front();
-        }
-      }
-    } else {
-      // Never stored single-use session keys, use read/write locks.
-      absl::ReaderMutexLock l(&session_keys_mu_);
-      if (!session_keys_.empty()) {
-        // Use the most recently stored session key, since it has the highest
-        // probability of still being recognized/accepted by the server.
-        SSL_SESSION* session = session_keys_.front().get();
-        SSL_set_session(ssl_con.get(), session);
+    // Resume only with sessions cached for the same SNI to avoid cross-host resumption.
+    absl::WriterMutexLock l(&session_keys_mu_);
+    auto& queue = session_keys_by_sni_[server_name_indication];
+    if (!queue.empty()) {
+      SSL_SESSION* session = queue.front().get();
+      SSL_set_session(ssl_con.get(), session);
+      // If single-use (TLS 1.3), remove after first use.
+      if (SSL_SESSION_should_be_single_use(session)) {
+        queue.pop_front();
       }
     }
   }
@@ -187,19 +175,24 @@ ClientContextImpl::newSsl(const Network::TransportSocketOptionsConstSharedPtr& o
   return ssl_con;
 }
 
-int ClientContextImpl::newSessionKey(SSL_SESSION* session) {
-  // In case we ever store single-use session key (TLS 1.3),
-  // we need to switch to using write/write locks.
-  if (SSL_SESSION_should_be_single_use(session)) {
-    session_keys_single_use_ = true;
-  }
+int ClientContextImpl::newSessionKey(SSL* ssl, SSL_SESSION* session) {
+  const char* sni_cstr = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+  std::string sni = sni_cstr != nullptr ? std::string(sni_cstr) : std::string();
+
   absl::WriterMutexLock l(&session_keys_mu_);
-  // Evict oldest entries.
-  while (session_keys_.size() >= max_session_keys_) {
-    session_keys_.pop_back();
+
+  // Track if single-use sessions are seen for this SNI.
+  if (SSL_SESSION_should_be_single_use(session)) {
+    session_keys_single_use_by_sni_[sni] = true;
   }
-  // Add new session key at the front of the queue, so that it's used first.
-  session_keys_.push_front(bssl::UniquePtr<SSL_SESSION>(session));
+
+  auto& queue = session_keys_by_sni_[sni];
+  // Evict oldest entries per SNI.
+  while (queue.size() >= max_session_keys_) {
+    queue.pop_back();
+  }
+  // Add new session key at the front of the queue for this SNI.
+  queue.push_front(bssl::UniquePtr<SSL_SESSION>(session));
   return 1; // Tell BoringSSL that we took ownership of the session.
 }
 

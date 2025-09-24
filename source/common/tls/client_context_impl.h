@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "absl/container/flat_hash_map.h"
 
 #include "envoy/network/transport_socket.h"
 #include "envoy/ssl/context.h"
@@ -52,7 +53,7 @@ private:
                     Server::Configuration::CommonFactoryContext& factory_context,
                     absl::Status& creation_status);
 
-  int newSessionKey(SSL_SESSION* session);
+  int newSessionKey(SSL* ssl, SSL_SESSION* session);
 
   const std::string server_name_indication_;
   const bool auto_host_sni_;
@@ -60,8 +61,11 @@ private:
   const bool enforce_rsa_key_usage_;
   const size_t max_session_keys_;
   absl::Mutex session_keys_mu_;
-  std::deque<bssl::UniquePtr<SSL_SESSION>> session_keys_ ABSL_GUARDED_BY(session_keys_mu_);
-  bool session_keys_single_use_{false};
+  // Keyed by SNI to avoid cross-host session resumption issues.
+  absl::flat_hash_map<std::string, std::deque<bssl::UniquePtr<SSL_SESSION>>> session_keys_by_sni_
+      ABSL_GUARDED_BY(session_keys_mu_);
+  absl::flat_hash_map<std::string, bool> session_keys_single_use_by_sni_
+      ABSL_GUARDED_BY(session_keys_mu_);
 };
 
 } // namespace Tls
